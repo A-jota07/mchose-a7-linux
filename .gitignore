@@ -1,0 +1,5 @@
+mchose-a7-control
+mchose-a7-control.exe
+*.o
+*~
+.DS_Store
