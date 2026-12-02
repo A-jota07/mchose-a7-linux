@@ -1,4 +1,6 @@
-# MCHOSE Gaming Mice & Receivers (Realtek / Nordic / etc.)
+# MCHOSE & Rapoo Gaming Mice & Receivers
 # Grants non-root user access via uaccess and plugdev/input groups
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3837", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="3837", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="24ae", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="24ae", MODE="0666", TAG+="uaccess"

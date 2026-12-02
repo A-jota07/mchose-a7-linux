@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=MCHOSE M HUB (A7 V2 Ultra)
-Comment=Gerenciador de DPI, Polling Rate 8K, Sensor PAW3950 e Botões para MCHOSE A7 V2 Ultra
+Name=Mouse Control Center - Linux
+Comment=Gerenciador de DPI, Polling Rate, Sensor PAW3950, Botões e Macros para MCHOSE A7 V2 Ultra e Rapoo MT760
 Exec=/home/junior/workspace/mchose-a7-linux/mchose-a7-control
 Icon=input-mouse
 Terminal=false
 Categories=Settings;HardwareSettings;Utility;
-Keywords=mchose;mouse;a7;dpi;polling;paw3950;
+Keywords=mchose;rapoo;mouse;a7;mt760;dpi;polling;macro;
