@@ -13,6 +13,7 @@
 #define RAPOO_NUM_BUTTONS       11
 #define RAPOO_MAX_MACROS        16
 #define RAPOO_MAX_MACRO_STEPS   32
+#define RAPOO_MAX_COMPUTERS     6
 
 typedef enum {
     RAPOO_CAT_BASIC = 0,
@@ -97,6 +98,15 @@ typedef struct {
     const char *label;
 } RapooKeyDef;
 
+typedef struct {
+    uint32_t current_rf;
+    uint32_t rf_list[RAPOO_MAX_COMPUTERS];
+    bool slot_valid[RAPOO_MAX_COMPUTERS];
+    int current_slot; /* 0..5, or -1 if unknown */
+    int order[RAPOO_MAX_COMPUTERS];
+    int order_count;
+} RapooCrossInfo;
+
 /* Metadata tables */
 const RapooButtonDef *rapoo_get_button_defs(int *count);
 const RapooFuncDef *rapoo_get_func_defs(int *count);
@@ -121,6 +131,12 @@ bool rapoo_set_polling_rate(RapooDevice *dev, RapooConfig *cfg, uint16_t hz);
 bool rapoo_set_button(RapooDevice *dev, int slot, const RapooButtonMapping *m);
 bool rapoo_upload_macro(RapooDevice *dev, int macro_idx, const RapooMacro *macro);
 bool rapoo_factory_reset(RapooDevice *dev, RapooConfig *cfg);
+
+/* M+ Cross-Computer switching */
+bool rapoo_read_cross_info(RapooDevice *dev, RapooCrossInfo *info);
+bool rapoo_switch_computer(RapooDevice *dev, int target_slot, uint16_t screen_w, uint16_t screen_h);
+bool rapoo_write_computer_order(RapooDevice *dev, const int *order, int count);
+bool rapoo_delete_computer_slot(RapooDevice *dev, int slot);
 
 /* Local persistent config (~/.config/mchose-a7/rapoo_config.ini) */
 bool rapoo_save_local_config(const RapooConfig *cfg);

@@ -1581,7 +1581,7 @@ static GtkWidget *build_home_page(void) {
     gtk_style_context_add_class(gtk_widget_get_style_context(header), "top-bar");
 
     GtkWidget *tbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    GtkWidget *title = gtk_label_new("Mouse Control Center - Linux");
+    GtkWidget *title = gtk_label_new("Mhub");
     gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_style_context_add_class(gtk_widget_get_style_context(title), "app-title");
     GtkWidget *sub = gtk_label_new("Selecione o dispositivo para configurar DPI, Polling Rate, Botões e Macros");
@@ -1806,7 +1806,7 @@ int main(int argc, char **argv) {
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     g_app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(g_app.window), "Mouse Control Center - Linux");
+    gtk_window_set_title(GTK_WINDOW(g_app.window), "Mhub");
     gtk_window_set_default_size(GTK_WINDOW(g_app.window), 920, 680);
     gtk_widget_set_size_request(g_app.window, 720, 520);
     g_signal_connect(g_app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);

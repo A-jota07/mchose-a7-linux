@@ -376,7 +376,7 @@ typedef struct {
     GtkWidget *lbl_status_msg;
 
     GtkWidget *sub_stack;
-    GtkWidget *nav_btn[5];
+    GtkWidget *nav_btn[6];
 
     /* DPI widgets */
     GtkWidget *btn_dpi_select[RAPOO_MAX_DPI_STAGES];
@@ -415,6 +415,15 @@ typedef struct {
     GtkWidget *cmb_step_type;
     GtkWidget *cmb_step_key;
     GtkWidget *spin_step_delay;
+
+    /* Cross-Computer (M+) widgets */
+    RapooCrossInfo cross_info;
+    bool cross_loaded;
+    GtkWidget *cross_cards_box;
+    GtkWidget *lbl_cross_summary;
+    GtkWidget *sw_edge_switch;
+    guint edge_timer;
+    gint64 edge_cooldown_until_us;
 } RapooUIState;
 
 static RapooUIState g_rapoo;
@@ -444,6 +453,7 @@ static GtkWidget *rapoo_wrap_scrolled(GtkWidget *child) {
 }
 
 static void rapoo_populate_macro_ui(void);
+static void rapoo_populate_cross_ui(void);
 
 static void rapoo_populate_ui(void) {
     g_rapoo.updating_ui = true;
@@ -529,6 +539,7 @@ static void rapoo_populate_ui(void) {
     }
 
     rapoo_populate_macro_ui();
+    rapoo_populate_cross_ui();
     g_rapoo.updating_ui = false;
 }
 
@@ -566,6 +577,7 @@ void rapoo_ui_refresh(void) {
         memcpy(g_rapoo.cfg.buttons, hw_cfg.buttons, sizeof(hw_cfg.buttons));
         rapoo_save_local_config(&g_rapoo.cfg);
     }
+    g_rapoo.cross_loaded = rapoo_read_cross_info(&g_rapoo.dev, &g_rapoo.cross_info);
 
     g_rapoo.connected = true;
     char msg[160];
@@ -613,6 +625,10 @@ void rapoo_ui_cleanup(void) {
         g_source_remove(g_rapoo.dpi_save_timer);
         g_rapoo.dpi_save_timer = 0;
     }
+    if (g_rapoo.edge_timer) {
+        g_source_remove(g_rapoo.edge_timer);
+        g_rapoo.edge_timer = 0;
+    }
     rapoo_close(&g_rapoo.dev);
 }
 
@@ -636,9 +652,10 @@ static void on_rapoo_fix_perm_clicked(GtkButton *btn, gpointer data) {
 static void on_rapoo_nav_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     int idx = GPOINTER_TO_INT(data);
-    const char *pages[5] = { "dpi", "remap", "params", "macro", "hz" };
+    if (idx < 0 || idx >= 6) return;
+    const char *pages[6] = { "dpi", "remap", "params", "macro", "cross", "hz" };
     gtk_stack_set_visible_child_name(GTK_STACK(g_rapoo.sub_stack), pages[idx]);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         rapoo_set_pill(g_rapoo.nav_btn[i], i == idx, "rapoo-nav-active", "nav-tab");
     }
 }
@@ -1586,6 +1603,326 @@ static GtkWidget *build_rapoo_macro_page(void) {
     return hbox;
 }
 
+/* ===================== Cross-Computer (M+) Page ===================== */
+
+static void rapoo_get_screen_size(uint16_t *w, uint16_t *h) {
+    *w = 1920;
+    *h = 1080;
+    GdkDisplay *disp = gdk_display_get_default();
+    if (!disp) return;
+    GdkMonitor *mon = gdk_display_get_primary_monitor(disp);
+    if (!mon) mon = gdk_display_get_monitor(disp, 0);
+    if (mon) {
+        GdkRectangle geom;
+        gdk_monitor_get_geometry(mon, &geom);
+        if (geom.width > 0) *w = (uint16_t)geom.width;
+        if (geom.height > 0) *h = (uint16_t)geom.height;
+    }
+}
+
+static void on_cross_refresh_clicked(GtkButton *btn, gpointer data) {
+    (void)btn; (void)data;
+    if (!g_rapoo.connected) {
+        rapoo_set_status("Conecte o Rapoo MT760 para atualizar os computadores pareados.");
+        return;
+    }
+    g_rapoo.cross_loaded = rapoo_read_cross_info(&g_rapoo.dev, &g_rapoo.cross_info);
+    rapoo_populate_cross_ui();
+    rapoo_set_status(g_rapoo.cross_loaded
+                     ? "✓ Lista de computadores M+ atualizada."
+                     : g_rapoo.dev.last_error);
+}
+
+static void on_cross_switch_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    if (!g_rapoo.connected) return;
+    int target_slot = GPOINTER_TO_INT(data);
+    if (target_slot < 0 || target_slot >= RAPOO_MAX_COMPUTERS) return;
+    uint16_t sw = 1920, sh = 1080;
+    rapoo_get_screen_size(&sw, &sh);
+    if (rapoo_switch_computer(&g_rapoo.dev, target_slot, sw, sh)) {
+        g_rapoo.cross_info.current_slot = target_slot;
+        g_rapoo.cross_info.current_rf = g_rapoo.cross_info.rf_list[target_slot];
+        rapoo_populate_cross_ui();
+        char msg[128];
+        snprintf(msg, sizeof(msg), "✓ Mouse alternado para PC %d.", target_slot + 1);
+        rapoo_set_status(msg);
+    } else {
+        rapoo_set_status(g_rapoo.dev.last_error);
+    }
+}
+
+static void on_cross_move_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    if (!g_rapoo.connected || !g_rapoo.cross_loaded) return;
+    int packed = GPOINTER_TO_INT(data);
+    int pos = packed >> 1;
+    int dir = (packed & 1) ? 1 : -1;
+    int new_pos = pos + dir;
+    if (pos < 0 || pos >= g_rapoo.cross_info.order_count ||
+        new_pos < 0 || new_pos >= g_rapoo.cross_info.order_count) {
+        return;
+    }
+    int tmp = g_rapoo.cross_info.order[pos];
+    g_rapoo.cross_info.order[pos] = g_rapoo.cross_info.order[new_pos];
+    g_rapoo.cross_info.order[new_pos] = tmp;
+
+    if (rapoo_write_computer_order(&g_rapoo.dev, g_rapoo.cross_info.order, g_rapoo.cross_info.order_count)) {
+        rapoo_populate_cross_ui();
+        rapoo_set_status("✓ Ordem dos computadores atualizada.");
+    } else {
+        rapoo_set_status(g_rapoo.dev.last_error);
+    }
+}
+
+static void on_cross_delete_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    if (!g_rapoo.connected) return;
+    int slot = GPOINTER_TO_INT(data);
+    if (slot < 0 || slot >= RAPOO_MAX_COMPUTERS) return;
+
+    GtkWidget *dlg = gtk_message_dialog_new(
+        g_rapoo.parent_window,
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        GTK_MESSAGE_QUESTION,
+        GTK_BUTTONS_YES_NO,
+        "Remover PC %d (RF 0x%08X) da lista de pareamento M+?",
+        slot + 1, g_rapoo.cross_info.rf_list[slot]);
+    gint res = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    if (res != GTK_RESPONSE_YES) return;
+
+    if (rapoo_delete_computer_slot(&g_rapoo.dev, slot)) {
+        g_rapoo.cross_loaded = rapoo_read_cross_info(&g_rapoo.dev, &g_rapoo.cross_info);
+        rapoo_populate_cross_ui();
+        rapoo_set_status("✓ Computador removido do pareamento M+.");
+    } else {
+        rapoo_set_status(g_rapoo.dev.last_error);
+    }
+}
+
+static gboolean on_cross_edge_poll(gpointer data) {
+    (void)data;
+    if (!g_rapoo.connected || !g_rapoo.cross_loaded || g_rapoo.cross_info.order_count < 2) {
+        return G_SOURCE_CONTINUE;
+    }
+    gint64 now = g_get_monotonic_time();
+    if (now < g_rapoo.edge_cooldown_until_us) {
+        return G_SOURCE_CONTINUE;
+    }
+
+    GdkDisplay *disp = gdk_display_get_default();
+    if (!disp) return G_SOURCE_CONTINUE;
+    GdkSeat *seat = gdk_display_get_default_seat(disp);
+    if (!seat) return G_SOURCE_CONTINUE;
+    GdkDevice *ptr = gdk_seat_get_pointer(seat);
+    if (!ptr) return G_SOURCE_CONTINUE;
+
+    int px = 0, py = 0;
+    gdk_device_get_position(ptr, NULL, &px, &py);
+    GdkMonitor *mon = gdk_display_get_monitor_at_point(disp, px, py);
+    if (!mon) mon = gdk_display_get_primary_monitor(disp);
+    if (!mon) return G_SOURCE_CONTINUE;
+
+    GdkRectangle geom;
+    gdk_monitor_get_geometry(mon, &geom);
+
+    int cur_pos = -1;
+    for (int i = 0; i < g_rapoo.cross_info.order_count; i++) {
+        if (g_rapoo.cross_info.order[i] == g_rapoo.cross_info.current_slot) {
+            cur_pos = i;
+            break;
+        }
+    }
+    if (cur_pos < 0) return G_SOURCE_CONTINUE;
+
+    int target_slot = -1;
+    if (px <= geom.x + 1 && cur_pos > 0) {
+        target_slot = g_rapoo.cross_info.order[cur_pos - 1];
+    } else if (px >= geom.x + geom.width - 2 && cur_pos < g_rapoo.cross_info.order_count - 1) {
+        target_slot = g_rapoo.cross_info.order[cur_pos + 1];
+    }
+
+    if (target_slot >= 0) {
+        g_rapoo.edge_cooldown_until_us = now + 1500000; /* 1.5s cooldown */
+        if (rapoo_switch_computer(&g_rapoo.dev, target_slot,
+                                  (uint16_t)geom.width, (uint16_t)geom.height)) {
+            g_rapoo.cross_info.current_slot = target_slot;
+            g_rapoo.cross_info.current_rf = g_rapoo.cross_info.rf_list[target_slot];
+            rapoo_populate_cross_ui();
+            char msg[128];
+            snprintf(msg, sizeof(msg), "✓ Edge Switch: mouse enviado para PC %d.", target_slot + 1);
+            rapoo_set_status(msg);
+        }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean on_cross_edge_switch_toggled(GtkSwitch *sw, gboolean state, gpointer data) {
+    (void)sw; (void)data;
+    if (state) {
+        if (!g_rapoo.edge_timer) {
+            g_rapoo.edge_timer = g_timeout_add(50, on_cross_edge_poll, NULL);
+        }
+        rapoo_set_status("Troca automática nas bordas da tela ativada.");
+    } else {
+        if (g_rapoo.edge_timer) {
+            g_source_remove(g_rapoo.edge_timer);
+            g_rapoo.edge_timer = 0;
+        }
+        rapoo_set_status("Troca automática nas bordas da tela desativada.");
+    }
+    return FALSE;
+}
+
+static void rapoo_populate_cross_ui(void) {
+    if (!g_rapoo.cross_cards_box) return;
+
+    GList *children = gtk_container_get_children(GTK_CONTAINER(g_rapoo.cross_cards_box));
+    for (GList *l = children; l; l = l->next) {
+        gtk_widget_destroy(GTK_WIDGET(l->data));
+    }
+    g_list_free(children);
+
+    if (!g_rapoo.connected || !g_rapoo.cross_loaded) {
+        gtk_label_set_text(GTK_LABEL(g_rapoo.lbl_cross_summary),
+                           "Conecte o Rapoo MT760 para visualizar os receptores pareados.");
+        GtkWidget *empty = gtk_label_new("Nenhum receptor carregado.");
+        gtk_style_context_add_class(gtk_widget_get_style_context(empty), "dim-label");
+        gtk_box_pack_start(GTK_BOX(g_rapoo.cross_cards_box), empty, TRUE, TRUE, 12);
+        gtk_widget_show_all(g_rapoo.cross_cards_box);
+        return;
+    }
+
+    char sum[160];
+    snprintf(sum, sizeof(sum),
+             "Receptor atual: 0x%08X  •  %d computador(es) pareado(s)  •  Ativo: PC %d",
+             g_rapoo.cross_info.current_rf,
+             g_rapoo.cross_info.order_count,
+             g_rapoo.cross_info.current_slot >= 0 ? g_rapoo.cross_info.current_slot + 1 : 1);
+    gtk_label_set_text(GTK_LABEL(g_rapoo.lbl_cross_summary), sum);
+
+    if (g_rapoo.cross_info.order_count == 0) {
+        GtkWidget *empty = gtk_label_new("Nenhum computador pareado encontrado na memória do mouse.");
+        gtk_style_context_add_class(gtk_widget_get_style_context(empty), "dim-label");
+        gtk_box_pack_start(GTK_BOX(g_rapoo.cross_cards_box), empty, TRUE, TRUE, 12);
+        gtk_widget_show_all(g_rapoo.cross_cards_box);
+        return;
+    }
+
+    for (int pos = 0; pos < g_rapoo.cross_info.order_count; pos++) {
+        int slot = g_rapoo.cross_info.order[pos];
+        bool is_current = (slot == g_rapoo.cross_info.current_slot);
+
+        GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_style_context_add_class(gtk_widget_get_style_context(card), "card");
+        gtk_widget_set_size_request(card, 190, -1);
+
+        char title[32];
+        snprintf(title, sizeof(title), "PC %d", slot + 1);
+        GtkWidget *lbl_pc = gtk_label_new(title);
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl_pc), "section-title");
+        gtk_box_pack_start(GTK_BOX(card), lbl_pc, FALSE, FALSE, 0);
+
+        char rf_str[32];
+        snprintf(rf_str, sizeof(rf_str), "RF: 0x%08X", g_rapoo.cross_info.rf_list[slot]);
+        GtkWidget *lbl_rf = gtk_label_new(rf_str);
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl_rf), "dim-label");
+        gtk_box_pack_start(GTK_BOX(card), lbl_rf, FALSE, FALSE, 0);
+
+        if (is_current) {
+            GtkWidget *badge = gtk_label_new("Este PC (Ativo)");
+            gtk_style_context_add_class(gtk_widget_get_style_context(badge), "badge-conn");
+            gtk_box_pack_start(GTK_BOX(card), badge, FALSE, FALSE, 2);
+        } else {
+            GtkWidget *btn_jump = gtk_button_new_with_label("Pular para este PC");
+            gtk_style_context_add_class(gtk_widget_get_style_context(btn_jump), "rapoo-pill-active");
+            g_signal_connect(btn_jump, "clicked",
+                             G_CALLBACK(on_cross_switch_clicked), GINT_TO_POINTER(slot));
+            gtk_box_pack_start(GTK_BOX(card), btn_jump, FALSE, FALSE, 2);
+        }
+
+        GtkWidget *ord_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_halign(ord_row, GTK_ALIGN_CENTER);
+
+        GtkWidget *btn_left = gtk_button_new_with_label("←");
+        gtk_widget_set_sensitive(btn_left, pos > 0);
+        g_signal_connect(btn_left, "clicked",
+                         G_CALLBACK(on_cross_move_clicked), GINT_TO_POINTER((pos << 1) | 0));
+        gtk_box_pack_start(GTK_BOX(ord_row), btn_left, FALSE, FALSE, 0);
+
+        GtkWidget *btn_right = gtk_button_new_with_label("→");
+        gtk_widget_set_sensitive(btn_right, pos < g_rapoo.cross_info.order_count - 1);
+        g_signal_connect(btn_right, "clicked",
+                         G_CALLBACK(on_cross_move_clicked), GINT_TO_POINTER((pos << 1) | 1));
+        gtk_box_pack_start(GTK_BOX(ord_row), btn_right, FALSE, FALSE, 0);
+
+        GtkWidget *btn_del = gtk_button_new_with_label("Remover");
+        gtk_widget_set_sensitive(btn_del, !is_current);
+        g_signal_connect(btn_del, "clicked",
+                         G_CALLBACK(on_cross_delete_clicked), GINT_TO_POINTER(slot));
+        gtk_box_pack_start(GTK_BOX(ord_row), btn_del, FALSE, FALSE, 0);
+
+        gtk_box_pack_start(GTK_BOX(card), ord_row, FALSE, FALSE, 2);
+        gtk_box_pack_start(GTK_BOX(g_rapoo.cross_cards_box), card, FALSE, FALSE, 0);
+    }
+    gtk_widget_show_all(g_rapoo.cross_cards_box);
+}
+
+static GtkWidget *build_rapoo_cross_page(void) {
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    gtk_widget_set_margin_start(page, 24);
+    gtk_widget_set_margin_end(page, 24);
+    gtk_widget_set_margin_top(page, 18);
+    gtk_widget_set_margin_bottom(page, 18);
+
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card), "card");
+
+    GtkWidget *top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *lbl_t = gtk_label_new("M+ Cross-Computer (Modo Offline / Hardware)");
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl_t), "section-title");
+    gtk_widget_set_halign(lbl_t, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(top_row), lbl_t, TRUE, TRUE, 0);
+
+    GtkWidget *btn_ref = gtk_button_new_with_label("Atualizar lista");
+    gtk_style_context_add_class(gtk_widget_get_style_context(btn_ref), "rapoo-pill");
+    g_signal_connect(btn_ref, "clicked", G_CALLBACK(on_cross_refresh_clicked), NULL);
+    gtk_box_pack_end(GTK_BOX(top_row), btn_ref, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), top_row, FALSE, FALSE, 0);
+
+    g_rapoo.lbl_cross_summary = gtk_label_new("Conecte o Rapoo MT760 para visualizar os receptores pareados.");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_rapoo.lbl_cross_summary), "dim-label");
+    gtk_widget_set_halign(g_rapoo.lbl_cross_summary, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(card), g_rapoo.lbl_cross_summary, FALSE, FALSE, 0);
+
+    GtkWidget *hscroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(hscroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    g_rapoo.cross_cards_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_container_add(GTK_CONTAINER(hscroll), g_rapoo.cross_cards_box);
+    gtk_box_pack_start(GTK_BOX(card), hscroll, FALSE, FALSE, 6);
+
+    gtk_box_pack_start(GTK_BOX(page), card, FALSE, FALSE, 0);
+
+    GtkWidget *edge_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_style_context_add_class(gtk_widget_get_style_context(edge_card), "card");
+    GtkWidget *edge_lbl = gtk_label_new("Troca automática nas bordas da tela (Edge Switch)");
+    gtk_widget_set_halign(edge_lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(edge_card), edge_lbl, TRUE, TRUE, 0);
+
+    g_rapoo.sw_edge_switch = gtk_switch_new();
+    g_signal_connect(g_rapoo.sw_edge_switch, "state-set",
+                     G_CALLBACK(on_cross_edge_switch_toggled), NULL);
+    gtk_box_pack_end(GTK_BOX(edge_card), g_rapoo.sw_edge_switch, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), edge_card, FALSE, FALSE, 0);
+
+    gtk_container_add(GTK_CONTAINER(scroll), page);
+    return scroll;
+}
+
 GtkWidget *rapoo_ui_create_page(GtkWindow *parent_window,
                                  RapooVoidCallback on_back_home,
                                  RapooVoidCallback on_fix_udev,
@@ -1641,11 +1978,11 @@ GtkWidget *rapoo_ui_create_page(GtkWindow *parent_window,
 
     gtk_box_pack_start(GTK_BOX(root), header, FALSE, FALSE, 0);
 
-    /* Nav Bar (DPI | Remapear Botões | Parâmetros (Hz) | Macros | Medidor de Hz) */
+    /* Nav Bar (DPI | Remapear Botões | Parâmetros (Hz) | Macros | Cross-Computer | Medidor de Hz) */
     GtkWidget *nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(nav), "nav-bar");
-    const char *nav_labels[5] = { "DPI", "Remapear Botões", "Parâmetros (Hz)", "Macros", "Medidor de Hz" };
-    for (int i = 0; i < 5; i++) {
+    const char *nav_labels[6] = { "DPI", "Remapear Botões", "Parâmetros (Hz)", "Macros", "Cross-Computer", "Medidor de Hz" };
+    for (int i = 0; i < 6; i++) {
         g_rapoo.nav_btn[i] = gtk_button_new_with_label(nav_labels[i]);
         gtk_style_context_add_class(gtk_widget_get_style_context(g_rapoo.nav_btn[i]),
                                     i == 0 ? "rapoo-nav-active" : "nav-tab");
@@ -1678,6 +2015,7 @@ GtkWidget *rapoo_ui_create_page(GtkWindow *parent_window,
     gtk_stack_add_named(GTK_STACK(g_rapoo.sub_stack), build_rapoo_remap_page(), "remap");
     gtk_stack_add_named(GTK_STACK(g_rapoo.sub_stack), build_rapoo_params_page(), "params");
     gtk_stack_add_named(GTK_STACK(g_rapoo.sub_stack), build_rapoo_macro_page(), "macro");
+    gtk_stack_add_named(GTK_STACK(g_rapoo.sub_stack), build_rapoo_cross_page(), "cross");
     gtk_stack_add_named(GTK_STACK(g_rapoo.sub_stack),
                         app_create_hz_meter_page(rapoo_hz_is_active, NULL), "hz");
     gtk_box_pack_start(GTK_BOX(root), g_rapoo.sub_stack, TRUE, TRUE, 0);

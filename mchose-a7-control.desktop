@@ -1,6 +1,7 @@
+#!/usr/bin/env xdg-open
 [Desktop Entry]
 Type=Application
-Name=Mouse Control Center - Linux
+Name=Mhub
 Comment=Gerenciador de DPI, Polling Rate, Sensor PAW3950, Botões e Macros para MCHOSE A7 V2 Ultra e Rapoo MT760
 Exec=/home/junior/workspace/mchose-a7-linux/mchose-a7-control
 Icon=input-mouse

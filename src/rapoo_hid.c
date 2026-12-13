@@ -631,8 +631,14 @@ bool rapoo_set_dpi(RapooDevice *dev, const RapooConfig *cfg) {
 
     int pos = 0;
     int enabled_cnt = 0;
+    uint8_t packed_idx = 0;
+    bool found_active = false;
     for (int i = 0; i < RAPOO_MAX_DPI_STAGES; i++) {
         if (cfg->dpi_enabled[i]) {
+            if (i == cfg->current_dpi_index) {
+                packed_idx = (uint8_t)enabled_cnt;
+                found_active = true;
+            }
             uint16_t v = cfg->dpi[i];
             if (v < RAPOO_DPI_MIN) v = RAPOO_DPI_MIN;
             if (v > RAPOO_DPI_MAX) v = RAPOO_DPI_MAX;
@@ -643,6 +649,7 @@ bool rapoo_set_dpi(RapooDevice *dev, const RapooConfig *cfg) {
         }
     }
     if (enabled_cnt == 0) enabled_cnt = 1;
+    if (!found_active) packed_idx = 0;
     for (int i = 0; i < RAPOO_MAX_DPI_STAGES && pos < 14; i++) {
         if (!cfg->dpi_enabled[i]) {
             uint16_t v = cfg->dpi[i];
@@ -659,7 +666,7 @@ bool rapoo_set_dpi(RapooDevice *dev, const RapooConfig *cfg) {
     if (!rapoo_write_flash(dev, 0x0638, 0x10, data)) return false;
 
     uint8_t idx_blk[4];
-    idx_blk[0] = (cfg->current_dpi_index < RAPOO_MAX_DPI_STAGES) ? cfg->current_dpi_index : 0;
+    idx_blk[0] = packed_idx;
     idx_blk[1] = cfg->dpi_idx_reserved[0];
     idx_blk[2] = cfg->dpi_idx_reserved[1];
     idx_blk[3] = cfg->dpi_idx_reserved[2];
@@ -739,6 +746,115 @@ bool rapoo_factory_reset(RapooDevice *dev, RapooConfig *cfg) {
         if (!rapoo_set_button(dev, s, &cfg->buttons[s])) return false;
     }
     return true;
+}
+
+bool rapoo_read_cross_info(RapooDevice *dev, RapooCrossInfo *info) {
+    if (!dev || !info) return false;
+    memset(info, 0, sizeof(*info));
+    info->current_slot = -1;
+
+    uint8_t resp[32];
+    if (dev->is_wireless) {
+        uint8_t dpkt[32];
+        memset(dpkt, 0, sizeof(dpkt));
+        dpkt[0] = 0xA3;
+        dpkt[1] = 0xA4;
+        dpkt[2] = 0x18;
+        dpkt[3] = 0x20;
+        if (rapoo_send_raw(dev, dpkt, resp)) {
+            info->current_rf = (uint32_t)resp[4] |
+                               ((uint32_t)resp[5] << 8) |
+                               ((uint32_t)resp[6] << 16) |
+                               ((uint32_t)resp[7] << 24);
+        }
+    }
+
+    uint8_t rf_buf[24];
+    memset(rf_buf, 0xFF, sizeof(rf_buf));
+    if (!rapoo_read_flash(dev, 0x0034, 24, rf_buf)) return false;
+
+    for (int i = 0; i < RAPOO_MAX_COMPUTERS; i++) {
+        uint32_t rf = (uint32_t)rf_buf[i * 4] |
+                      ((uint32_t)rf_buf[i * 4 + 1] << 8) |
+                      ((uint32_t)rf_buf[i * 4 + 2] << 16) |
+                      ((uint32_t)rf_buf[i * 4 + 3] << 24);
+        info->rf_list[i] = rf;
+        info->slot_valid[i] = (rf != 0xFFFFFFFFu && rf != 0x00000000u);
+        if (info->slot_valid[i] && info->current_rf != 0 && rf == info->current_rf) {
+            info->current_slot = i;
+        }
+    }
+
+    uint8_t ord_buf[8];
+    memset(ord_buf, 0xFF, sizeof(ord_buf));
+    bool seen[RAPOO_MAX_COMPUTERS] = {false};
+    if (rapoo_read_flash(dev, 0x004C, 8, ord_buf)) {
+        for (int i = 0; i < RAPOO_MAX_COMPUTERS - 1; i++) {
+            uint8_t b = ord_buf[i];
+            if (b == 0x00 || b == 0xFF || !(b & 0x80)) break;
+            int left = b & 0x07;
+            int right = (b >> 3) & 0x07;
+            if (left < RAPOO_MAX_COMPUTERS && info->slot_valid[left] && !seen[left]) {
+                info->order[info->order_count++] = left;
+                seen[left] = true;
+            }
+            if (right < RAPOO_MAX_COMPUTERS && info->slot_valid[right] && !seen[right]) {
+                info->order[info->order_count++] = right;
+                seen[right] = true;
+            }
+        }
+    }
+
+    for (int i = 0; i < RAPOO_MAX_COMPUTERS; i++) {
+        if (info->slot_valid[i] && !seen[i] && info->order_count < RAPOO_MAX_COMPUTERS) {
+            info->order[info->order_count++] = i;
+            seen[i] = true;
+        }
+    }
+    if (info->current_slot < 0 && info->order_count > 0) {
+        info->current_slot = info->order[0];
+    }
+    return true;
+}
+
+bool rapoo_switch_computer(RapooDevice *dev, int target_slot, uint16_t screen_w, uint16_t screen_h) {
+    if (!dev || target_slot < 0 || target_slot >= RAPOO_MAX_COMPUTERS) return false;
+    uint8_t pkt[32];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = dev->is_wireless ? 0xA5 : 0xFF;
+    pkt[1] = 0xAE;
+    pkt[2] = (uint8_t)(screen_w & 0xFF);
+    pkt[3] = (uint8_t)((screen_w >> 8) & 0xFF);
+    pkt[4] = (uint8_t)(screen_h & 0xFF);
+    pkt[5] = (uint8_t)((screen_h >> 8) & 0xFF);
+    pkt[6] = (uint8_t)target_slot;
+    return rapoo_send_raw(dev, pkt, NULL);
+}
+
+bool rapoo_write_computer_order(RapooDevice *dev, const int *order, int count) {
+    if (!dev || !order || count < 1 || count > RAPOO_MAX_COMPUTERS) return false;
+    uint8_t pkt[32];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = dev->is_wireless ? 0xA5 : 0xFF;
+    pkt[1] = 0xAF;
+    for (int i = 0; i < count - 1; i++) {
+        if (order[i] == order[i + 1]) {
+            pkt[2 + i] = 0x00;
+        } else {
+            pkt[2 + i] = (uint8_t)(0x80 | ((order[i + 1] & 0x07) << 3) | (order[i] & 0x07));
+        }
+    }
+    return rapoo_send_raw(dev, pkt, NULL);
+}
+
+bool rapoo_delete_computer_slot(RapooDevice *dev, int slot) {
+    if (!dev || slot < 0 || slot >= RAPOO_MAX_COMPUTERS) return false;
+    uint8_t pkt[32];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = dev->is_wireless ? 0xA5 : 0xFF;
+    pkt[1] = 0xB1;
+    pkt[2] = (uint8_t)(1u << slot);
+    return rapoo_send_raw(dev, pkt, NULL);
 }
 
 static void get_rapoo_config_path(char *out, size_t sz) {
